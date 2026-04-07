@@ -1,0 +1,60 @@
+# 协同反馈机制伪代码
+
+class DBYOLO(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.backbone = CSPDarknet()  # 骨干网络
+        self.neck = PAN_FPN()         # 颈部网络
+        self.dynamic_rcbam = DynamicRCBAM()  # 动态注意力模块
+        self.addo_head = ADDO_Head()         # 双分支检测头
+        
+        # 可学习的初始角度参数
+        self.initial_theta = nn.Parameter(torch.zeros(1))
+        
+    def forward(self, x):
+        # 提取基础特征
+        backbone_features = self.backbone(x)
+        neck_features = self.neck(backbone_features)
+        
+        # --- 协同反馈循环开始 ---
+        
+        # 第一阶段：基于初始角度的初步感知
+        theta_initial = self.initial_theta.expand(neck_features.size(0), 1)
+        features_stage1 = self.dynamic_rcbam(neck_features, theta_initial)
+        bboxes_stage1, theta_refined = self.addo_head(features_stage1)
+        
+        # 第二阶段：基于精修角度的精准感知
+        features_stage2 = self.dynamic_rcbam(neck_features, theta_refined.detach())
+        final_bboxes, final_theta = self.addo_head(features_stage2)
+        
+        # --- 协同反馈循环结束 ---
+        
+        # 训练时返回所有结果用于损失计算
+        # 推理时只返回最终结果
+        if self.training:
+            return {
+                'stage1': (bboxes_stage1, theta_refined),
+                'stage2': (final_bboxes, final_theta)
+            }
+        else:
+            return final_bboxes
+
+# 训练时的损失计算
+def calculate_total_loss(outputs, targets):
+    # 只使用第二阶段的输出计算最终损失
+    final_bboxes, final_theta = outputs['stage2']
+    
+    # 计算各项损失
+    cls_loss = focal_loss(final_bboxes.classifications, targets.cls)
+    reg_loss = gwd_loss(final_bboxes.regressions, targets.reg)
+    angle_loss = angle_smooth_l1_loss(final_theta, targets.theta)
+    
+    total_loss = cls_loss + reg_loss + angle_loss
+    return total_loss
+
+# 关键公式：
+# 1. theta_initial = learnable_parameter  # 可学习的初始角度
+# 2. features_stage1 = DynamicRCBAM(features, theta_initial)
+# 3. bboxes_stage1, theta_refined = ADDO_Head(features_stage1)  
+# 4. features_stage2 = DynamicRCBAM(features, theta_refined)  # 反馈回路
+# 5. final_bboxes, final_theta = ADDO_Head(features_stage2)
